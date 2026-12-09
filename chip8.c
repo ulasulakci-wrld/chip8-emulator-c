@@ -11,6 +11,8 @@
 #define SCALE 15
 #define START_ADDRESS 0x200
 #define FONTSET_START 0x050
+#define SAMPLE_RATE 44100
+#define TONE_FREQ 440
 
 typedef struct {
     uint8_t memory[MEMORY_SIZE];
@@ -43,6 +45,24 @@ const uint8_t fontset[80] = {
     0xF0, 0x80, 0xF0, 0x80, 0xF0, // E
     0xF0, 0x80, 0xF0, 0x80, 0x80  // F
 };
+
+// sound_timer > 0 iken gerçek zamanlı 440 Hz kare dalga (square wave) üretir
+void audio_callback(void *userdata, Uint8 *stream, int len) {
+    Chip8 *cpu = (Chip8 *)userdata;
+    int16_t *samples = (int16_t *)stream;
+    int sample_count = len / (int)sizeof(int16_t);
+    static uint32_t sample_index = 0;
+    const uint32_t half_period = SAMPLE_RATE / (TONE_FREQ * 2);
+
+    for (int i = 0; i < sample_count; i++) {
+        if (cpu->sound_timer > 0) {
+            samples[i] = ((sample_index / half_period) % 2) ? 3000 : -3000;
+        } else {
+            samples[i] = 0;
+        }
+        sample_index++;
+    }
+}
 
 void chip8_init(Chip8 *cpu) {
     memset(cpu, 0, sizeof(Chip8));
@@ -200,7 +220,6 @@ void chip8_cycle(Chip8 *cpu) {
     }
 }
 
-// 16 tuşlu CHIP-8 hex klavyesini modern klavyeye (1234 / QWER / ASDF / ZXCV) bağlar
 void handle_input(Chip8 *cpu, SDL_Event *event, int *running) {
     if (event->type == SDL_QUIT) {
         *running = 0;
@@ -235,26 +254,29 @@ int main(int argc, char **argv) {
     if (argc >= 2) {
         if (!chip8_load_rom(&cpu, argv[1])) return 1;
     } else {
-        // Dosya verilmezse klavye kontrollü interaktif 'A' harfi demosunu çalıştır
-        // Kontroller: W (Yukarı), S (Aşağı), A (Sol), D (Sağ), ESC (Çıkış)
+        // Space tuşuna basıldığında 440 Hz bip sesi veren interaktif demo
         uint8_t interactive_demo[] = {
-            0x60, 0x1E, // V0 = 30 (X)
-            0x61, 0x0E, // V1 = 14 (Y)
+            0x60, 0x1E, // V0 = 30
+            0x61, 0x0E, // V1 = 14
             0x62, 0x0A, // V2 = 'A'
             0xF2, 0x29, // I = 'A' font adresi
             // Döngü (0x208):
             0x00, 0xE0, // CLS
             0xD0, 0x15, // DRW V0, V1, 5
-            0x63, 0x05, // V3 = 5 ('W' tuşu -> Yukarı)
+            0x63, 0x05, // V3 = 5 ('W' -> Yukarı & Bip)
             0xE3, 0xA1, // SKNP V3
             0x71, 0xFF, // V1 -= 1
-            0x63, 0x08, // V3 = 8 ('S' tuşu -> Aşağı)
+            0xE3, 0xA1, // SKNP V3
+            0x64, 0x04, // V4 = 4
+            0xE3, 0xA1, // SKNP V3
+            0xF4, 0x18, // LD ST, V4 (Bip sesi çal)
+            0x63, 0x08, // V3 = 8 ('S' -> Aşağı)
             0xE3, 0xA1, // SKNP V3
             0x71, 0x01, // V1 += 1
-            0x63, 0x07, // V3 = 7 ('A' tuşu -> Sol)
+            0x63, 0x07, // V3 = 7 ('A' -> Sol)
             0xE3, 0xA1, // SKNP V3
             0x70, 0xFF, // V0 -= 1
-            0x63, 0x09, // V3 = 9 ('D' tuşu -> Sağ)
+            0x63, 0x09, // V3 = 9 ('D' -> Sağ)
             0xE3, 0xA1, // SKNP V3
             0x70, 0x01, // V0 += 1
             0x12, 0x08  // JP 0x208
@@ -262,13 +284,27 @@ int main(int argc, char **argv) {
         memcpy(&cpu.memory[START_ADDRESS], interactive_demo, sizeof(interactive_demo));
     }
 
-    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) {
         fprintf(stderr, "SDL baslatilamadi: %s\n", SDL_GetError());
         return 1;
     }
 
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = SAMPLE_RATE;
+    want.format = AUDIO_S16SYS;
+    want.channels = 1;
+    want.samples = 512;
+    want.callback = audio_callback;
+    want.userdata = &cpu;
+
+    SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (audio_dev > 0) {
+        SDL_PauseAudioDevice(audio_dev, 0);
+    }
+
     SDL_Window *window = SDL_CreateWindow(
-        "CHIP-8 Emulator (C + SDL2)",
+        "CHIP-8 Emulator (C + SDL2 Audio/Video)",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         GFX_WIDTH * SCALE, GFX_HEIGHT * SCALE,
         SDL_WINDOW_SHOWN
@@ -283,7 +319,6 @@ int main(int argc, char **argv) {
             handle_input(&cpu, &event, &running);
         }
 
-        // 60 FPS başına ~10 CPU komutu (~600 Hz işlemci hızı)
         for (int i = 0; i < 10; i++) {
             chip8_cycle(&cpu);
         }
@@ -291,11 +326,9 @@ int main(int argc, char **argv) {
         if (cpu.delay_timer > 0) cpu.delay_timer--;
         if (cpu.sound_timer > 0) cpu.sound_timer--;
 
-        // Arka plan: Koyu yeşil-siyah fosfor ekran
         SDL_SetRenderDrawColor(renderer, 15, 25, 20, 255);
         SDL_RenderClear(renderer);
 
-        // Pikseller: Retro fosfor yeşili
         SDL_SetRenderDrawColor(renderer, 50, 255, 130, 255);
         for (int y = 0; y < GFX_HEIGHT; y++) {
             for (int x = 0; x < GFX_WIDTH; x++) {
@@ -307,9 +340,10 @@ int main(int argc, char **argv) {
         }
 
         SDL_RenderPresent(renderer);
-        SDL_Delay(16); // ~60 FPS
+        SDL_Delay(16);
     }
 
+    if (audio_dev > 0) SDL_CloseAudioDevice(audio_dev);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
